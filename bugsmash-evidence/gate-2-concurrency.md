@@ -70,3 +70,18 @@ Actual provider tokens and monetary cost remain unmeasured. The result does not
 yet justify a lease; it justifies comparing minimal single-flight and
 concurrency-safe persistence mechanisms.
 
+## Prior review history
+
+The non-atomic empty-survey check was already raised by CodeRabbit in the
+original implementation PR on 2026-05-27. The author replied "not needed"; the
+bot deferred on the grounds that the per-user rate limit reduces a same-user
+race and that same-survey, multi-user concurrency was unlikely.
+
+This changes how the evidence should be presented:
+
+- do not claim the concurrency concern as a novel discovery;
+- do not claim that two complete datasets persist;
+- do show that a per-user rate limit does not serialize collaborators;
+- use the deterministic PostgreSQL result to replace the review's untested
+  theory with the actual failure mode: duplicated generation work followed by
+  one rejected action at tag uniqueness.
