@@ -95,14 +95,14 @@ vi.mock("@/app/(app)/workspaces/[workspaceId]/surveys/[surveyId]/(analysis)/summ
 const { generateExampleResponsesAction } =
   await import("@/app/(app)/workspaces/[workspaceId]/surveys/[surveyId]/(analysis)/summary/actions");
 
-const invoke = () =>
+const invoke = (userId = "bugsmash_user") =>
   (
     generateExampleResponsesAction as unknown as (args: {
       ctx: { user: { id: string } };
       parsedInput: { surveyId: string };
     }) => Promise<{ createdCount: number }>
   )({
-    ctx: { user: { id: "bugsmash_user" } },
+    ctx: { user: { id: userId } },
     parsedInput: { surveyId: SURVEY_ID },
   });
 
@@ -208,6 +208,48 @@ describe("Bug Smash baseline: AI example response batch atomicity", () => {
       displays: 3,
       tags: 1,
       tagLinks: 2,
+    });
+  });
+
+  test("two different users both generate, then one fails at the concurrent tag upsert", async () => {
+    let releaseCountReads: (() => void) | undefined;
+    const bothCountsRead = new Promise<void>((resolve) => {
+      releaseCountReads = resolve;
+    });
+    let countReads = 0;
+
+    mocks.getResponseCountBySurveyId.mockImplementation(async () => {
+      const count = await prisma.response.count({ where: { surveyId: SURVEY_ID } });
+      countReads += 1;
+      if (countReads === 2) {
+        releaseCountReads?.();
+      }
+      await bothCountsRead;
+      return count;
+    });
+    mocks.createResponseWithQuotaEvaluation.mockImplementation(
+      async ({ marker, displayId }: { marker: number; displayId: string }) =>
+        await prisma.response.create({
+          data: {
+            surveyId: SURVEY_ID,
+            displayId,
+            finished: true,
+            data: { marker },
+          },
+        })
+    );
+
+    const results = await Promise.allSettled([invoke("bugsmash_user_a"), invoke("bugsmash_user_b")]);
+
+    expect(mocks.generateExampleResponseDataset).toHaveBeenCalledTimes(2);
+    expect(results.map(({ status }) => status).sort()).toEqual(["fulfilled", "rejected"]);
+    const rejection = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    expect(rejection?.reason).toMatchObject({ code: "P2002" });
+    expect(await counts()).toEqual({
+      responses: 4,
+      displays: 4,
+      tags: 1,
+      tagLinks: 4,
     });
   });
 });
