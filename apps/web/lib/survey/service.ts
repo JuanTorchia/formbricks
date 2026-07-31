@@ -165,12 +165,17 @@ const reconcilePersistedSurveySchedulingIfDue = async ({
   return transformPrismaSurvey<TSurvey>(reconciledSurvey);
 };
 
-export const getSurvey = reactCache(async (surveyId: string): Promise<TSurvey | null> => {
+type TSurveyPrismaClient = Pick<Prisma.TransactionClient, "survey">;
+
+export const loadSurvey = async (
+  prismaClient: TSurveyPrismaClient,
+  surveyId: string
+): Promise<TSurvey | null> => {
   validateInputs([surveyId, ZId]);
 
   let surveyPrisma;
   try {
-    surveyPrisma = await prisma.survey.findUnique({
+    surveyPrisma = await prismaClient.survey.findUnique({
       where: {
         id: surveyId,
       },
@@ -189,7 +194,11 @@ export const getSurvey = reactCache(async (surveyId: string): Promise<TSurvey | 
   }
 
   return transformPrismaSurvey<TSurvey>(surveyPrisma);
-});
+};
+
+export const getSurvey = reactCache(
+  async (surveyId: string): Promise<TSurvey | null> => await loadSurvey(prisma, surveyId)
+);
 
 export const getSurveysByActionClassId = reactCache(
   async (actionClassId: string, page?: number): Promise<TSurvey[]> => {

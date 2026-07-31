@@ -9,7 +9,15 @@ import {
 } from "@formbricks/types/errors";
 import { TSurveyQuota, TSurveyQuotaInput } from "@formbricks/types/quota";
 import { validateInputs } from "@/lib/utils/validate";
-import { createQuota, deleteQuota, getQuota, getQuotas, reduceQuotaLimits, updateQuota } from "./quotas";
+import {
+  createQuota,
+  deleteQuota,
+  getQuota,
+  getQuotas,
+  loadQuotas,
+  reduceQuotaLimits,
+  updateQuota,
+} from "./quotas";
 
 // Mock dependencies
 vi.mock("@formbricks/database", () => ({
@@ -101,6 +109,21 @@ describe("Quota Service", () => {
         where: { surveyId: mockSurveyId },
         orderBy: { createdAt: "desc" },
       });
+    });
+
+    test("should load quotas with the provided transaction client", async () => {
+      const findMany = vi.fn().mockResolvedValue([mockQuota]);
+      const transaction = {
+        surveyQuota: {
+          findMany,
+        },
+      } as unknown as Prisma.TransactionClient;
+
+      const result = await loadQuotas(transaction, mockSurveyId);
+
+      expect(result).toEqual([mockQuota]);
+      expect(findMany).toHaveBeenCalledOnce();
+      expect(prisma.surveyQuota.findMany).not.toHaveBeenCalled();
     });
 
     test("should throw DatabaseError on Prisma error", async () => {

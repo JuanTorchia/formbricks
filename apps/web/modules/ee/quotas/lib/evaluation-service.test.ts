@@ -229,6 +229,118 @@ describe("Quota Evaluation Service", () => {
       expect(getSurvey).toHaveBeenCalledWith(mockSurveyId);
     });
 
+    test("should reuse preloaded quota context without global survey or quota reads", async () => {
+      const input: QuotaEvaluationInput = {
+        surveyId: mockSurveyId,
+        responseId: mockResponseId,
+        data: mockResponseData,
+        responseFinished: true,
+        tx: asTx(mockTx),
+        context: {
+          survey: mockSurvey,
+          quotas: [mockQuota],
+        },
+        onError: "throw",
+      };
+      vi.mocked(evaluateQuotas).mockReturnValue({
+        passedQuotas: [mockQuota],
+        failedQuotas: [],
+      });
+      vi.mocked(handleQuotas).mockResolvedValue(null);
+
+      await expect(evaluateResponseQuotas(input)).resolves.toEqual({
+        quotaFull: null,
+        shouldEndSurvey: false,
+      });
+
+      expect(getQuotas).not.toHaveBeenCalled();
+      expect(getSurvey).not.toHaveBeenCalled();
+      expect(handleQuotas).toHaveBeenCalledWith(
+        mockSurveyId,
+        mockResponseId,
+        {
+          passedQuotas: [mockQuota],
+          failedQuotas: [],
+        },
+        true,
+        mockTx,
+        { onError: "throw" }
+      );
+    });
+
+    test("should reject quota context without its transaction and strict mode", async () => {
+      await expect(
+        evaluateResponseQuotas({
+          surveyId: mockSurveyId,
+          responseId: mockResponseId,
+          data: mockResponseData,
+          responseFinished: true,
+          context: {
+            survey: mockSurvey,
+            quotas: [mockQuota],
+          },
+        } as unknown as QuotaEvaluationInput)
+      ).rejects.toThrow(
+        "Quota evaluation context, transaction, and strict error handling must be provided together"
+      );
+    });
+
+    test("should reject strict mode without quota context", async () => {
+      await expect(
+        evaluateResponseQuotas({
+          surveyId: mockSurveyId,
+          responseId: mockResponseId,
+          data: mockResponseData,
+          responseFinished: true,
+          tx: asTx(mockTx),
+          onError: "throw",
+        } as unknown as QuotaEvaluationInput)
+      ).rejects.toThrow(
+        "Quota evaluation context, transaction, and strict error handling must be provided together"
+      );
+    });
+
+    test("should reject quota context from a different survey", async () => {
+      await expect(
+        evaluateResponseQuotas({
+          surveyId: mockSurveyId,
+          responseId: mockResponseId,
+          data: mockResponseData,
+          responseFinished: true,
+          tx: asTx(mockTx),
+          context: {
+            survey: { ...mockSurvey, id: "differentSurveyId" },
+            quotas: [mockQuota],
+          },
+          onError: "throw",
+        })
+      ).rejects.toThrow("Quota evaluation context does not match the survey");
+    });
+
+    test("should propagate quota errors when strict evaluation is requested", async () => {
+      const quotaError = new Error("quota write failed");
+      vi.mocked(evaluateQuotas).mockReturnValue({
+        passedQuotas: [mockQuota],
+        failedQuotas: [],
+      });
+      vi.mocked(handleQuotas).mockRejectedValue(quotaError);
+
+      await expect(
+        evaluateResponseQuotas({
+          surveyId: mockSurveyId,
+          responseId: mockResponseId,
+          data: mockResponseData,
+          responseFinished: true,
+          tx: asTx(mockTx),
+          context: {
+            survey: mockSurvey,
+            quotas: [mockQuota],
+          },
+          onError: "throw",
+        })
+      ).rejects.toBe(quotaError);
+    });
+
     test("should process quotas successfully and return shouldEndSurvey false when quota action is not endSurvey", async () => {
       const input: QuotaEvaluationInput = {
         surveyId: mockSurveyId,

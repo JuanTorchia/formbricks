@@ -2,7 +2,7 @@ import "server-only";
 import { prisma } from "@formbricks/database";
 import { Prisma } from "@formbricks/database/prisma";
 import { TContactAttributes } from "@formbricks/types/contact-attribute";
-import { ResourceNotFoundError } from "@formbricks/types/errors";
+import { InvalidInputError, ResourceNotFoundError } from "@formbricks/types/errors";
 import { TResponseWithQuotaFull } from "@formbricks/types/quota";
 import { TResponse, TResponseInput, ZResponseInput } from "@formbricks/types/responses";
 import {
@@ -16,6 +16,7 @@ import { getOrganization } from "@/lib/organization/service";
 import { calculateTtcTotal } from "@/lib/response/utils";
 import { getOrganizationIdFromWorkspaceId } from "@/lib/utils/helper";
 import { validateInputs } from "@/lib/utils/validate";
+import { QuotaEvaluationContext } from "@/modules/ee/quotas/lib/evaluation-service";
 import { getContactByUserId } from "./contact";
 
 export const responseSelection = {
@@ -59,12 +60,72 @@ export const responseSelection = {
 export const createResponseWithQuotaEvaluation = async (
   responseInput: TResponseInput
 ): Promise<TResponseWithQuotaFull> => {
-  return await createClientResponseWithQuotaEvaluation(responseInput, createResponse);
+  return await createResponseWithQuotaEvaluationInternal(responseInput);
 };
+
+export const createExampleResponseWithQuotaEvaluation = async (
+  responseInput: TResponseInput,
+  options: TResponsePersistenceOptions
+): Promise<TResponseWithQuotaFull> => {
+  const { tx, context } = options;
+
+  if (!tx || !context) {
+    throw new InvalidInputError("Caller-owned transaction and persistence context must be provided together");
+  }
+
+  if (responseInput.userId) {
+    throw new InvalidInputError("A persistence context does not support contact-linked responses");
+  }
+  if (
+    context.workspaceId !== responseInput.workspaceId ||
+    context.quotaEvaluation.survey.id !== responseInput.surveyId ||
+    context.quotaEvaluation.survey.workspaceId !== responseInput.workspaceId ||
+    context.quotaEvaluation.quotas.some((quota) => quota.surveyId !== responseInput.surveyId)
+  ) {
+    throw new InvalidInputError("Persistence context does not match the response");
+  }
+
+  return await createResponseWithQuotaEvaluationInternal(responseInput, options);
+};
+
+const createResponseWithQuotaEvaluationInternal = async (
+  responseInput: TResponseInput,
+  options?: TResponsePersistenceOptions
+): Promise<TResponseWithQuotaFull> => {
+  const tx = options?.tx;
+  const context = options?.context;
+
+  return await createClientResponseWithQuotaEvaluation(
+    responseInput,
+    (input, transaction) => createResponseInternal(input, transaction, context),
+    tx && context
+      ? {
+          tx,
+          quotaEvaluationContext: context.quotaEvaluation,
+        }
+      : undefined
+  );
+};
+
+interface TResponsePersistenceContext {
+  workspaceId: string;
+  quotaEvaluation: QuotaEvaluationContext;
+}
+
+interface TResponsePersistenceOptions {
+  tx: Prisma.TransactionClient;
+  context: TResponsePersistenceContext;
+}
 
 export const createResponse = async (
   responseInput: TResponseInput,
   tx: Prisma.TransactionClient
+): Promise<TResponse> => await createResponseInternal(responseInput, tx);
+
+const createResponseInternal = async (
+  responseInput: TResponseInput,
+  tx: Prisma.TransactionClient,
+  context?: TResponsePersistenceContext
 ): Promise<TResponse> => {
   validateInputs([responseInput, ZResponseInput]);
 
@@ -73,10 +134,16 @@ export const createResponse = async (
   try {
     let contact: { id: string; attributes: TContactAttributes } | null = null;
 
-    const organizationId = await getOrganizationIdFromWorkspaceId(workspaceId);
-    const organization = await getOrganization(organizationId);
-    if (!organization) {
-      throw new ResourceNotFoundError("Organization", organizationId);
+    if (context) {
+      if (context.workspaceId !== workspaceId) {
+        throw new ResourceNotFoundError("workspace", workspaceId);
+      }
+    } else {
+      const organizationId = await getOrganizationIdFromWorkspaceId(workspaceId);
+      const organization = await getOrganization(organizationId);
+      if (!organization) {
+        throw new ResourceNotFoundError("Organization", organizationId);
+      }
     }
 
     if (userId) {
