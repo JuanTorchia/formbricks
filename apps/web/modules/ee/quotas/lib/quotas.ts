@@ -31,11 +31,16 @@ export const getQuota = reactCache(async (quotaId: string): Promise<TSurveyQuota
   }
 });
 
-export const getQuotas = reactCache(async (surveyId: string): Promise<TSurveyQuota[]> => {
+type TQuotaPrismaClient = Pick<Prisma.TransactionClient, "surveyQuota">;
+
+export const loadQuotas = async (
+  prismaClient: TQuotaPrismaClient,
+  surveyId: string
+): Promise<TSurveyQuota[]> => {
   validateInputs([surveyId, ZId]);
 
   try {
-    const quotas = await prisma.surveyQuota.findMany({
+    const quotas = await prismaClient.surveyQuota.findMany({
       where: {
         surveyId,
       },
@@ -52,7 +57,11 @@ export const getQuotas = reactCache(async (surveyId: string): Promise<TSurveyQuo
 
     throw error;
   }
-});
+};
+
+export const getQuotas = reactCache(
+  async (surveyId: string): Promise<TSurveyQuota[]> => await loadQuotas(prisma, surveyId)
+);
 
 export const createQuota = async (quota: TSurveyQuotaInput): Promise<TSurveyQuota> => {
   try {

@@ -2,10 +2,11 @@ import "server-only";
 import { prisma } from "@formbricks/database";
 import { Prisma } from "@formbricks/database/prisma";
 import type { TContactAttributes } from "@formbricks/types/contact-attribute";
+import { InvalidInputError } from "@formbricks/types/errors";
 import type { TResponse } from "@formbricks/types/responses";
 import type { TTag } from "@formbricks/types/tags";
 import { normalizeResponseLanguage } from "@/lib/response/utils";
-import { evaluateResponseQuotas } from "@/modules/ee/quotas/lib/evaluation-service";
+import { QuotaEvaluationContext, evaluateResponseQuotas } from "@/modules/ee/quotas/lib/evaluation-service";
 
 type TQuotaEvaluationResponseInput = {
   surveyId: string;
@@ -13,6 +14,11 @@ type TQuotaEvaluationResponseInput = {
   variables?: TResponse["variables"];
   language?: string;
 };
+
+interface TResponseTransactionOptions {
+  tx: Prisma.TransactionClient;
+  quotaEvaluationContext: QuotaEvaluationContext;
+}
 
 export const buildClientResponse = (
   responsePrisma: Omit<TResponse, "contact" | "tags"> & { tags: { tag: TTag }[] },
@@ -30,13 +36,21 @@ export const buildClientResponse = (
 
 export const createResponseWithQuotaEvaluation = async <TInput extends TQuotaEvaluationResponseInput>(
   responseInput: TInput,
-  createResponse: (responseInput: TInput, tx: Prisma.TransactionClient) => Promise<TResponse>
+  createResponse: (responseInput: TInput, tx: Prisma.TransactionClient) => Promise<TResponse>,
+  options?: TResponseTransactionOptions
 ) => {
+  if (options && (!options.tx || !options.quotaEvaluationContext)) {
+    throw new InvalidInputError(
+      "Caller-owned transaction and quota evaluation context must be provided together"
+    );
+  }
+
+  const quotaEvaluationContext = options?.quotaEvaluationContext;
   // Canonicalize once so quota evaluation uses the same code persisted on the response (createResponse
   // canonicalizes the stored value via the same helper). Keeps a request internally consistent.
   const canonicalLanguage = normalizeResponseLanguage(responseInput.language) ?? undefined;
-  return await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-    const response = await createResponse(responseInput, tx);
+  const createResponseAndEvaluateQuotas = async (transaction: Prisma.TransactionClient) => {
+    const response = await createResponse(responseInput, transaction);
 
     const quotaResult = await evaluateResponseQuotas({
       surveyId: responseInput.surveyId,
@@ -45,12 +59,20 @@ export const createResponseWithQuotaEvaluation = async <TInput extends TQuotaEva
       variables: responseInput.variables,
       language: canonicalLanguage,
       responseFinished: response.finished,
-      tx,
+      tx: transaction,
+      ...(quotaEvaluationContext && {
+        context: quotaEvaluationContext,
+        onError: "throw" as const,
+      }),
     });
 
     return {
       ...response,
       ...(quotaResult.quotaFull && { quotaFull: quotaResult.quotaFull }),
     };
-  });
+  };
+
+  return options?.tx
+    ? await createResponseAndEvaluateQuotas(options.tx)
+    : await prisma.$transaction(createResponseAndEvaluateQuotas);
 };

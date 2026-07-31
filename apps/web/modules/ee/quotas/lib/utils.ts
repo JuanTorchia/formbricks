@@ -9,6 +9,8 @@ import { updateResponse } from "@/lib/response/service";
 import { evaluateLogic } from "@/lib/surveyLogic/utils";
 import { validateInputs } from "@/lib/utils/validate";
 
+export type TQuotaErrorMode = "continue" | "throw";
+
 /**
  * Evaluates quotas against response data to determine screening status
  * @param survey - Survey with questions and variables for evaluation context
@@ -61,13 +63,16 @@ export const upsertResponseQuotaLinks = async (
   failedQuotas: TSurveyQuota[],
   tx: Prisma.TransactionClient
 ): Promise<void> => {
-  // remove records for quotas that failed
-  await tx.responseQuotaLink.deleteMany({
-    where: {
-      responseId,
-      quotaId: { in: failedQuotas.map((quota) => quota.id) },
-    },
-  });
+  // Remove records only when at least one quota failed. Avoid an unnecessary
+  // database round trip for the common all-matching case.
+  if (failedQuotas.length > 0) {
+    await tx.responseQuotaLink.deleteMany({
+      where: {
+        responseId,
+        quotaId: { in: failedQuotas.map((quota) => quota.id) },
+      },
+    });
+  }
 
   const fullQuotaIds = fullQuota.map((quota) => quota.id);
   const otherQuotaIds = otherQuota.map((quota) => quota.id);
@@ -123,7 +128,8 @@ export const handleQuotas = async (
   responseId: string,
   result: { passedQuotas: TSurveyQuota[]; failedQuotas: TSurveyQuota[] },
   responseFinished: boolean,
-  tx: Prisma.TransactionClient
+  tx: Prisma.TransactionClient,
+  options?: { onError?: TQuotaErrorMode }
 ): Promise<TSurveyQuota | null> => {
   try {
     validateInputs([surveyId, ZId], [responseId, ZId]);
@@ -178,6 +184,9 @@ export const handleQuotas = async (
 
     return firstScreenedOutQuota;
   } catch (error) {
+    if (options?.onError === "throw") {
+      throw error;
+    }
     logger.error({ error, responseId, surveyId }, "Error checking quotas full");
     return null;
   }
