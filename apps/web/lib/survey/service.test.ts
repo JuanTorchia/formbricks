@@ -38,6 +38,7 @@ import {
   getSurveysByActionClassId,
   getSurveysBySegmentId,
   loadNewSegmentInSurvey,
+  loadSurvey,
   updateSurvey,
   updateSurveyInternal,
 } from "./service";
@@ -219,6 +220,21 @@ describe("Tests for getSurvey", () => {
       prisma.survey.findUnique.mockResolvedValueOnce(null);
       const survey = await getSurvey(mockId);
       expect(survey).toBeNull();
+    });
+
+    test("loads and transforms a survey with the provided transaction client", async () => {
+      const findUnique = vi.fn().mockResolvedValue(mockSurveyOutput);
+      const transaction = {
+        survey: {
+          findUnique,
+        },
+      } as unknown as Prisma.TransactionClient;
+
+      const survey = await loadSurvey(transaction, mockId);
+
+      expect(survey).toEqual(mockTransformedSurveyOutput);
+      expect(findUnique).toHaveBeenCalledOnce();
+      expect(prisma.survey.findUnique).not.toHaveBeenCalled();
     });
   });
 

@@ -9,11 +9,19 @@ import {
 } from "@formbricks/types/errors";
 import { TSurveyQuota } from "@formbricks/types/quota";
 import { TResponseInput } from "@formbricks/types/responses";
+import { createResponseWithQuotaEvaluation as createClientResponseWithQuotaEvaluation } from "@/app/api/client/[workspaceId]/responses/lib/response";
 import { getOrganization } from "@/lib/organization/service";
 import { calculateTtcTotal } from "@/lib/response/utils";
 import { getOrganizationIdFromWorkspaceId } from "@/lib/utils/helper";
 import { evaluateResponseQuotas } from "@/modules/ee/quotas/lib/evaluation-service";
-import { createResponse, createResponseWithQuotaEvaluation } from "./response";
+import {
+  createExampleResponseWithQuotaEvaluation,
+  createResponse,
+  createResponseWithQuotaEvaluation,
+} from "./response";
+
+type TResponsePersistenceOptions = Parameters<typeof createExampleResponseWithQuotaEvaluation>[1];
+type TResponsePersistenceContext = TResponsePersistenceOptions["context"];
 
 vi.mock("server-only", () => ({}));
 
@@ -253,6 +261,175 @@ describe("createResponseWithQuotaEvaluation", () => {
       tags: [],
     });
     expect(result).not.toHaveProperty("quotaFull");
+  });
+
+  test("should reject a caller-owned transaction without persistence context", async () => {
+    await expect(
+      createExampleResponseWithQuotaEvaluation(mockResponseInput, {
+        tx: mockTx as unknown as Prisma.TransactionClient,
+      } as unknown as TResponsePersistenceOptions)
+    ).rejects.toThrow("Caller-owned transaction and persistence context must be provided together");
+  });
+
+  test("should reuse prevalidated persistence context without global organization reads", async () => {
+    const persistenceContext = {
+      workspaceId,
+      quotaEvaluation: {
+        survey: {
+          id: mockResponseInput.surveyId,
+          workspaceId,
+        },
+        quotas: [],
+      },
+    } as unknown as TResponsePersistenceContext;
+    vi.mocked(evaluateResponseQuotas).mockResolvedValue({
+      shouldEndSurvey: false,
+      quotaFull: undefined,
+    });
+
+    await createExampleResponseWithQuotaEvaluation(mockResponseInput, {
+      tx: mockTx as unknown as Prisma.TransactionClient,
+      context: persistenceContext,
+    });
+
+    expect(getOrganizationIdFromWorkspaceId).not.toHaveBeenCalled();
+    expect(getOrganization).not.toHaveBeenCalled();
+    expect(evaluateResponseQuotas).toHaveBeenCalledWith(
+      expect.objectContaining({
+        context: persistenceContext.quotaEvaluation,
+        tx: mockTx,
+      })
+    );
+  });
+
+  test("should reject a persistence context without a caller-owned transaction", async () => {
+    const persistenceContext = {
+      workspaceId,
+      quotaEvaluation: {
+        survey: { id: mockResponseInput.surveyId, workspaceId },
+        quotas: [],
+      },
+    } as unknown as TResponsePersistenceContext;
+
+    await expect(
+      createExampleResponseWithQuotaEvaluation(mockResponseInput, {
+        context: persistenceContext,
+      } as unknown as TResponsePersistenceOptions)
+    ).rejects.toThrow("Caller-owned transaction and persistence context must be provided together");
+  });
+
+  test("should reject quota context without a transaction in the shared helper", async () => {
+    const invalidOptions = {
+      quotaEvaluationContext: {
+        survey: { id: mockResponseInput.surveyId, workspaceId },
+        quotas: [],
+      },
+    } as unknown as NonNullable<Parameters<typeof createClientResponseWithQuotaEvaluation>[2]>;
+
+    await expect(
+      createClientResponseWithQuotaEvaluation(mockResponseInput, vi.fn(), invalidOptions)
+    ).rejects.toThrow("Caller-owned transaction and quota evaluation context must be provided together");
+  });
+
+  test("should reject a transaction without quota context in the shared helper", async () => {
+    const invalidOptions = {
+      tx: mockTx as unknown as Prisma.TransactionClient,
+    } as NonNullable<Parameters<typeof createClientResponseWithQuotaEvaluation>[2]>;
+
+    await expect(
+      createClientResponseWithQuotaEvaluation(mockResponseInput, vi.fn(), invalidOptions)
+    ).rejects.toThrow("Caller-owned transaction and quota evaluation context must be provided together");
+  });
+
+  test("should reject persistence context from a different survey", async () => {
+    const persistenceContext = {
+      workspaceId,
+      quotaEvaluation: {
+        survey: { id: "differentSurveyId", workspaceId },
+        quotas: [],
+      },
+    } as unknown as TResponsePersistenceContext;
+
+    await expect(
+      createExampleResponseWithQuotaEvaluation(mockResponseInput, {
+        tx: mockTx as unknown as Prisma.TransactionClient,
+        context: persistenceContext,
+      })
+    ).rejects.toThrow("Persistence context does not match the response");
+  });
+
+  test("should reject persistence context containing a quota from a different survey", async () => {
+    const persistenceContext = {
+      workspaceId,
+      quotaEvaluation: {
+        survey: { id: mockResponseInput.surveyId, workspaceId },
+        quotas: [{ surveyId: "differentSurveyId" }],
+      },
+    } as unknown as TResponsePersistenceContext;
+
+    await expect(
+      createExampleResponseWithQuotaEvaluation(mockResponseInput, {
+        tx: mockTx as unknown as Prisma.TransactionClient,
+        context: persistenceContext,
+      })
+    ).rejects.toThrow("Persistence context does not match the response");
+  });
+
+  test("should reject contact-linked responses with a persistence context", async () => {
+    const persistenceContext = {
+      workspaceId,
+      quotaEvaluation: {
+        survey: { id: mockResponseInput.surveyId, workspaceId },
+        quotas: [],
+      },
+    } as unknown as TResponsePersistenceContext;
+
+    await expect(
+      createExampleResponseWithQuotaEvaluation(
+        { ...mockResponseInput, userId: "contact-user" },
+        {
+          tx: mockTx as unknown as Prisma.TransactionClient,
+          context: persistenceContext,
+        }
+      )
+    ).rejects.toThrow("A persistence context does not support contact-linked responses");
+  });
+
+  test("should reject persistence context from a different input workspace", async () => {
+    const persistenceContext = {
+      workspaceId: "differentWorkspaceId",
+      quotaEvaluation: {
+        survey: { id: mockResponseInput.surveyId, workspaceId },
+        quotas: [],
+      },
+    } as unknown as TResponsePersistenceContext;
+
+    await expect(
+      createExampleResponseWithQuotaEvaluation(mockResponseInput, {
+        tx: mockTx as unknown as Prisma.TransactionClient,
+        context: persistenceContext,
+      })
+    ).rejects.toThrow("Persistence context does not match the response");
+  });
+
+  test("should reject a context whose survey belongs to a different workspace", async () => {
+    const persistenceContext = {
+      workspaceId,
+      quotaEvaluation: {
+        survey: {
+          id: mockResponseInput.surveyId,
+          workspaceId: "differentWorkspaceId",
+        },
+        quotas: [],
+      },
+    } as unknown as TResponsePersistenceContext;
+
+    await expect(
+      createExampleResponseWithQuotaEvaluation(mockResponseInput, {
+        tx: mockTx as unknown as Prisma.TransactionClient,
+        context: persistenceContext,
+      })
+    ).rejects.toThrow("Persistence context does not match the response");
   });
 
   test("should return response with quotaFull when quota is exceeded with endSurvey action", async () => {
