@@ -30,7 +30,7 @@ implementation of the action.
 ## Command
 
 ```bash
-BUGSMASH_DATABASE_URL='postgresql://postgres:postgres@localhost:5432/formbricks_bugsmash?schema=public' \
+DATABASE_URL='postgresql://postgres:postgres@localhost:5432/formbricks_bugsmash?schema=public' \
   pnpm --filter @formbricks/web exec vitest run --config vitest.bugsmash.config.mts
 ```
 
@@ -87,4 +87,3 @@ Therefore:
 - Quota-link residue has not yet been evaluated.
 - This result does not justify a lease. It justifies investigating an atomic
   persistence boundary.
-

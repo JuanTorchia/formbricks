@@ -9,12 +9,11 @@ import {
   generateExampleResponseDataset,
   toExampleResponseInput,
 } from "@/app/(app)/workspaces/[workspaceId]/surveys/[surveyId]/(analysis)/summary/lib/example-responses";
-import { createResponseWithQuotaEvaluation } from "@/app/api/v1/client/[workspaceId]/responses/lib/response";
+import { createExampleResponseWithQuotaEvaluation } from "@/app/api/v1/client/[workspaceId]/responses/lib/response";
 import { assertOrganizationAIConfigured } from "@/lib/ai/service";
 import { capturePostHogEvent } from "@/lib/posthog";
 import { getResponseCountBySurveyId } from "@/lib/response/service";
-import { getSurvey, updateSurvey } from "@/lib/survey/service";
-import { addTagToRespone } from "@/lib/tagOnResponse/service";
+import { getSurvey, loadSurvey, updateSurvey } from "@/lib/survey/service";
 import { authenticatedActionClient } from "@/lib/utils/action-client";
 import { checkAuthorizationUpdated } from "@/lib/utils/action-client/action-client-middleware";
 import { convertToCsv } from "@/lib/utils/file-conversion";
@@ -25,6 +24,7 @@ import { withAuditLogging } from "@/modules/ee/audit-logs/lib/handler";
 import { generatePersonalLinks } from "@/modules/ee/contacts/lib/contacts";
 import { NO_CONTACTS_IN_SEGMENT_ERROR_CODE } from "@/modules/ee/contacts/lib/personal-link-errors";
 import { getIsContactsEnabled } from "@/modules/ee/license-check/lib/utils";
+import { loadQuotas } from "@/modules/ee/quotas/lib/quotas";
 import { getOrganizationLogoUrl } from "@/modules/ee/whitelabel/email-customization/lib/organization";
 import { sendEmbedSurveyPreviewEmail } from "@/modules/email";
 import { deleteResponsesAndDisplaysForSurvey } from "./lib/survey";
@@ -136,6 +136,8 @@ const ZGenerateExampleResponsesAction = z.object({
   surveyId: ZId,
 });
 
+const EXAMPLE_RESPONSE_PERSISTENCE_TIMEOUT_MS = 10_000;
+
 // Generates a small set of LLM-authored example responses for a survey that
 // has no real responses yet. Server-side gates: caller must have write access,
 // the org's AI smart-tools feature must be enabled and entitled, and the
@@ -199,46 +201,95 @@ export const generateExampleResponsesAction = authenticatedActionClient
       );
     }
 
-    // Tag every synthetic response so users can tell them apart from real ones
-    // in the responses list. Upsert handles the case where a previous run (or a
-    // user) already created the tag in this workspace.
-    const aiTag = await prisma.tag.upsert({
-      where: { workspaceId_name: { workspaceId, name: generatedDataset.tagName } },
-      create: { workspaceId, name: generatedDataset.tagName },
-      update: {},
-    });
+    return await prisma.$transaction(
+      async (tx) => {
+        // Generation happens before the transaction. Serialize competing example batches and survey
+        // updates, but do not block the FOR KEY SHARE lock taken by normal response/display FK inserts.
+        // Then re-check mutable survey state before this batch starts writing.
+        await tx.$queryRaw`SELECT id FROM "Survey" WHERE id = ${survey.id} FOR NO KEY UPDATE`;
+        const currentSurvey = await loadSurvey(tx, survey.id);
+        if (!currentSurvey) {
+          throw new ResourceNotFoundError("Survey", survey.id);
+        }
+        if (currentSurvey.archivedAt) {
+          throw new OperationNotAllowedError("Cannot generate example responses for an archived survey.");
+        }
+        if (currentSurvey.workspaceId !== workspaceId) {
+          throw new ResourceNotFoundError("Survey", survey.id);
+        }
 
-    for (const item of generatedDataset.responses) {
-      // Each response gets its own Display so the dashboard's "displays" count
-      // and completion-rate calc line up with the response row. Backdate the
-      // display to the same moment as the response — the assertDisplayOwnership
-      // check inside createResponse runs against the matching surveyId.
-      const display = await prisma.display.create({
-        data: { survey: { connect: { id: survey.id } }, createdAt: item.createdAt },
-        select: { id: true },
-      });
+        const currentResponseCount = await tx.response.count({ where: { surveyId: survey.id } });
+        if (currentResponseCount > 0) {
+          throw new OperationNotAllowedError(
+            "Example responses can only be generated for a survey that has no responses yet."
+          );
+        }
 
-      const response = await createResponseWithQuotaEvaluation(
-        toExampleResponseInput(survey.id, workspaceId, item, display.id)
-      );
-      await addTagToRespone(response.id, aiTag.id);
-      // `createResponse` ignores caller-supplied createdAt; backdate after the
-      // fact so the responses-over-time chart shows a realistic spread.
-      await prisma.response.update({
-        where: { id: response.id },
-        data: { createdAt: item.createdAt },
-      });
-    }
+        const currentWorkspace = await tx.workspace.findUnique({
+          where: { id: workspaceId },
+          select: { organizationId: true },
+        });
+        if (!currentWorkspace || currentWorkspace.organizationId !== organizationId) {
+          throw new ResourceNotFoundError("workspace", workspaceId);
+        }
 
-    // Extra view-only displays simulate respondents who saw the survey but
-    // didn't submit. Without these the completion rate would read 100%.
-    if (generatedDataset.displays.length > 0) {
-      await prisma.display.createMany({
-        data: generatedDataset.displays.map(({ createdAt }) => ({ surveyId: survey.id, createdAt })),
-      });
-    }
+        const persistenceContext = {
+          workspaceId,
+          quotaEvaluation: {
+            survey: currentSurvey,
+            quotas: await loadQuotas(tx, survey.id),
+          },
+        };
 
-    return { createdCount: generatedDataset.responses.length };
+        // Tag every synthetic response so users can tell them apart from real ones
+        // in the responses list. Upsert handles the case where a previous run (or a
+        // user) already created the tag in this workspace.
+        const aiTag = await tx.tag.upsert({
+          where: { workspaceId_name: { workspaceId, name: generatedDataset.tagName } },
+          create: { workspaceId, name: generatedDataset.tagName },
+          update: {},
+        });
+
+        const responseIds: string[] = [];
+        for (const item of generatedDataset.responses) {
+          // Each response gets its own Display so the dashboard's "displays" count
+          // and completion-rate calc line up with the response row. Backdate the
+          // display to the same moment as the response — the assertDisplayOwnership
+          // check inside createResponse runs against the matching surveyId.
+          const display = await tx.display.create({
+            data: { survey: { connect: { id: survey.id } }, createdAt: item.createdAt },
+            select: { id: true },
+          });
+
+          const response = await createExampleResponseWithQuotaEvaluation(
+            toExampleResponseInput(survey.id, workspaceId, item, display.id),
+            { tx, context: persistenceContext }
+          );
+          responseIds.push(response.id);
+          // `createResponse` ignores caller-supplied createdAt; backdate after the
+          // fact so the responses-over-time chart shows a realistic spread.
+          await tx.response.update({
+            where: { id: response.id },
+            data: { createdAt: item.createdAt },
+          });
+        }
+
+        await tx.tagsOnResponses.createMany({
+          data: responseIds.map((responseId) => ({ responseId, tagId: aiTag.id })),
+        });
+
+        // Extra view-only displays simulate respondents who saw the survey but
+        // didn't submit. Without these the completion rate would read 100%.
+        if (generatedDataset.displays.length > 0) {
+          await tx.display.createMany({
+            data: generatedDataset.displays.map(({ createdAt }) => ({ surveyId: survey.id, createdAt })),
+          });
+        }
+
+        return { createdCount: generatedDataset.responses.length };
+      },
+      { timeout: EXAMPLE_RESPONSE_PERSISTENCE_TIMEOUT_MS }
+    );
   });
 
 const ZGetEmailHtmlAction = z.object({

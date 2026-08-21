@@ -293,8 +293,7 @@ describe("Quota Utils", () => {
     test("should handle empty quota arrays within transaction", async () => {
       await upsertResponseQuotaLinks(mockResponseId, [], [], [], asTx(mockTx));
 
-      // deleteMany always runs; create/update are skipped when arrays are empty
-      expect(mockTx.responseQuotaLink.deleteMany).toHaveBeenCalledTimes(1);
+      expect(mockTx.responseQuotaLink.deleteMany).not.toHaveBeenCalled();
       expect(mockTx.responseQuotaLink.createMany).not.toHaveBeenCalled();
       expect(mockTx.responseQuotaLink.updateMany).not.toHaveBeenCalled();
     });
@@ -557,6 +556,20 @@ describe("Quota Utils", () => {
         },
         "Error checking quotas full"
       );
+    });
+
+    test("should propagate Prisma errors when strict handling is requested", async () => {
+      const prismaError = new Prisma.PrismaClientKnownRequestError("Database error", {
+        code: "P2002",
+        clientVersion: "1.0.0",
+      });
+      vi.mocked(mockTx.responseQuotaLink.groupBy).mockRejectedValue(prismaError);
+
+      await expect(
+        handleQuotas(mockSurveyId, mockResponseId, mockResult, true, asTx(mockTx), {
+          onError: "throw",
+        })
+      ).rejects.toBe(prismaError);
     });
 
     test("should handle updateResponse errors gracefully", async () => {

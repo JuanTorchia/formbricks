@@ -119,4 +119,3 @@ Status: known human hypothesis, not reproduced.
 - “The fix requires a lease”
 - “The feature always creates twenty responses”
 - Any production frequency, cost or affected-user estimate
-

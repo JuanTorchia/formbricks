@@ -1,16 +1,18 @@
+import { createId } from "@paralleldrive/cuid2";
 import { afterAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { prisma } from "@formbricks/database";
+import { Prisma } from "@formbricks/database/prisma";
 import { OperationNotAllowedError } from "@formbricks/types/errors";
 
-const WORKSPACE_ID = "bugsmash_workspace";
-const SURVEY_ID = "bugsmash_survey";
+const ORGANIZATION_ID = createId();
+const WORKSPACE_ID = createId();
+const SURVEY_ID = createId();
 
 const mocks = vi.hoisted(() => {
   const action = vi.fn((handler) => handler);
 
   return {
     action,
-    addTagToRespone: vi.fn(),
     checkAuthorizationUpdated: vi.fn(),
     createResponseWithQuotaEvaluation: vi.fn(),
     generateExampleResponseDataset: vi.fn(),
@@ -42,7 +44,7 @@ vi.mock("@/lib/ai/service", () => ({
 }));
 
 vi.mock("@/lib/utils/helper", () => ({
-  getOrganizationIdFromSurveyId: vi.fn(async () => "bugsmash_org"),
+  getOrganizationIdFromSurveyId: vi.fn(async () => ORGANIZATION_ID),
   getWorkspaceIdFromSurveyId: vi.fn(async () => WORKSPACE_ID),
 }));
 
@@ -60,18 +62,15 @@ vi.mock(
 );
 
 vi.mock("@/app/api/v1/client/[workspaceId]/responses/lib/response", () => ({
-  createResponseWithQuotaEvaluation: mocks.createResponseWithQuotaEvaluation,
-}));
-
-vi.mock("@/lib/tagOnResponse/service", () => ({
-  addTagToRespone: mocks.addTagToRespone,
+  createExampleResponseWithQuotaEvaluation: mocks.createResponseWithQuotaEvaluation,
 }));
 
 vi.mock("@/lib/response/service", () => ({
   getResponseCountBySurveyId: mocks.getResponseCountBySurveyId,
 }));
 
-vi.mock("@/lib/survey/service", () => ({
+vi.mock("@/lib/survey/service", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/survey/service")>()),
   getSurvey: mocks.getSurvey,
   updateSurvey: vi.fn(),
 }));
@@ -120,9 +119,9 @@ describe("Bug Smash baseline: AI example response batch atomicity", () => {
     vi.clearAllMocks();
 
     await prisma.organization.upsert({
-      where: { id: "bugsmash_org" },
+      where: { id: ORGANIZATION_ID },
       create: {
-        id: "bugsmash_org",
+        id: ORGANIZATION_ID,
         name: "Bug Smash",
         workspaces: {
           create: {
@@ -144,6 +143,10 @@ describe("Bug Smash baseline: AI example response batch atomicity", () => {
     await prisma.response.deleteMany({ where: { surveyId: SURVEY_ID } });
     await prisma.display.deleteMany({ where: { surveyId: SURVEY_ID } });
     await prisma.tag.deleteMany({ where: { workspaceId: WORKSPACE_ID } });
+    await prisma.survey.update({
+      where: { id: SURVEY_ID },
+      data: { archivedAt: null },
+    });
 
     mocks.checkAuthorizationUpdated.mockResolvedValue(undefined);
     mocks.getSurvey.mockResolvedValue({
@@ -155,23 +158,29 @@ describe("Bug Smash baseline: AI example response batch atomicity", () => {
       async () => await prisma.response.count({ where: { surveyId: SURVEY_ID } })
     );
     mocks.generateExampleResponseDataset.mockResolvedValue({
-      responses: [1, 2, 3, 4].map((marker) => ({
+      responses: Array.from({ length: 20 }, (_, index) => index + 1).map((marker) => ({
         marker,
-        createdAt: new Date(`2026-07-${20 + marker}T12:00:00.000Z`),
+        createdAt: new Date(`2026-07-${marker.toString().padStart(2, "0")}T12:00:00.000Z`),
       })),
-      displays: [],
+      displays: [
+        { createdAt: new Date("2026-07-19T12:00:00.000Z") },
+        { createdAt: new Date("2026-07-20T12:00:00.000Z") },
+      ],
       tagName: "AI-generated example response",
     });
 
     let createAttempt = 0;
     mocks.createResponseWithQuotaEvaluation.mockImplementation(
-      async ({ marker, displayId }: { marker: number; displayId: string }) => {
+      async (
+        { marker, displayId }: { marker: number; displayId: string },
+        { tx }: { tx: Prisma.TransactionClient }
+      ) => {
         createAttempt += 1;
         if (createAttempt === 3) {
           throw new Error("BUGSMASH_INJECTED_RESPONSE_3_FAILURE");
         }
 
-        return await prisma.response.create({
+        return await tx.response.create({
           data: {
             surveyId: SURVEY_ID,
             displayId,
@@ -181,37 +190,86 @@ describe("Bug Smash baseline: AI example response batch atomicity", () => {
         });
       }
     );
-    mocks.addTagToRespone.mockImplementation(
-      async (responseId: string, tagId: string) =>
-        await prisma.tagsOnResponses.create({ data: { responseId, tagId } })
-    );
   });
 
   afterAll(async () => {
     await prisma.$disconnect();
   });
 
-  test("a failure on response 3 leaves a partial dataset and blocks retry", async () => {
+  test("rolls back the complete example dataset when response 3 fails and allows retry", async () => {
     await expect(invoke()).rejects.toThrow("BUGSMASH_INJECTED_RESPONSE_3_FAILURE");
 
     expect(await counts()).toEqual({
-      responses: 2,
-      displays: 3,
-      tags: 1,
-      tagLinks: 2,
+      responses: 0,
+      displays: 0,
+      tags: 0,
+      tagLinks: 0,
     });
 
-    await expect(invoke()).rejects.toThrow(OperationNotAllowedError);
-    expect(mocks.generateExampleResponseDataset).toHaveBeenCalledTimes(1);
+    await expect(invoke()).resolves.toEqual({ createdCount: 20 });
+    expect(mocks.generateExampleResponseDataset).toHaveBeenCalledTimes(2);
     expect(await counts()).toEqual({
-      responses: 2,
-      displays: 3,
+      responses: 20,
+      displays: 22,
       tags: 1,
-      tagLinks: 2,
+      tagLinks: 20,
     });
   });
 
-  test("two different users both generate, then one fails at the concurrent tag upsert", async () => {
+  test("rolls back an expired persistence transaction and allows retry in the rate-limit-disabled harness", async () => {
+    mocks.createResponseWithQuotaEvaluation.mockImplementation(
+      async (
+        { marker, displayId }: { marker: number; displayId: string },
+        { tx }: { tx: Prisma.TransactionClient }
+      ) => {
+        if (marker === 3) {
+          await new Promise((resolve) => setTimeout(resolve, 10_100));
+        }
+
+        return await tx.response.create({
+          data: {
+            surveyId: SURVEY_ID,
+            displayId,
+            finished: true,
+            data: { marker },
+          },
+        });
+      }
+    );
+
+    await expect(invoke()).rejects.toMatchObject({ code: "P2028" });
+    expect(await counts()).toEqual({
+      responses: 0,
+      displays: 0,
+      tags: 0,
+      tagLinks: 0,
+    });
+
+    mocks.createResponseWithQuotaEvaluation.mockImplementation(
+      async (
+        { marker, displayId }: { marker: number; displayId: string },
+        { tx }: { tx: Prisma.TransactionClient }
+      ) =>
+        await tx.response.create({
+          data: {
+            surveyId: SURVEY_ID,
+            displayId,
+            finished: true,
+            data: { marker },
+          },
+        })
+    );
+
+    await expect(invoke()).resolves.toEqual({ createdCount: 20 });
+    expect(await counts()).toEqual({
+      responses: 20,
+      displays: 22,
+      tags: 1,
+      tagLinks: 20,
+    });
+  }, 20_000);
+
+  test("serializes two users after generation and rejects the second without partial writes", async () => {
     let releaseCountReads: (() => void) | undefined;
     const bothCountsRead = new Promise<void>((resolve) => {
       releaseCountReads = resolve;
@@ -228,8 +286,11 @@ describe("Bug Smash baseline: AI example response batch atomicity", () => {
       return count;
     });
     mocks.createResponseWithQuotaEvaluation.mockImplementation(
-      async ({ marker, displayId }: { marker: number; displayId: string }) =>
-        await prisma.response.create({
+      async (
+        { marker, displayId }: { marker: number; displayId: string },
+        { tx }: { tx: Prisma.TransactionClient }
+      ) =>
+        await tx.response.create({
           data: {
             surveyId: SURVEY_ID,
             displayId,
@@ -244,12 +305,142 @@ describe("Bug Smash baseline: AI example response batch atomicity", () => {
     expect(mocks.generateExampleResponseDataset).toHaveBeenCalledTimes(2);
     expect(results.map(({ status }) => status).sort()).toEqual(["fulfilled", "rejected"]);
     const rejection = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
-    expect(rejection?.reason).toMatchObject({ code: "P2002" });
+    expect(rejection?.reason).toBeInstanceOf(OperationNotAllowedError);
     expect(await counts()).toEqual({
-      responses: 4,
-      displays: 4,
+      responses: 20,
+      displays: 22,
       tags: 1,
-      tagLinks: 4,
+      tagLinks: 20,
+    });
+  });
+
+  test("does not block a real response that arrives during example-batch persistence", async () => {
+    let releasePersistence: (() => void) | undefined;
+    const persistenceReleased = new Promise<void>((resolve) => {
+      releasePersistence = resolve;
+    });
+    let markPersistencePaused: (() => void) | undefined;
+    const persistencePaused = new Promise<void>((resolve) => {
+      markPersistencePaused = resolve;
+    });
+
+    mocks.createResponseWithQuotaEvaluation.mockImplementation(
+      async (
+        { marker, displayId }: { marker: number; displayId: string },
+        { tx }: { tx: Prisma.TransactionClient }
+      ) => {
+        if (marker === 3) {
+          markPersistencePaused?.();
+          await persistenceReleased;
+        }
+
+        return await tx.response.create({
+          data: {
+            surveyId: SURVEY_ID,
+            displayId,
+            finished: true,
+            data: { marker },
+          },
+        });
+      }
+    );
+
+    const generation = invoke();
+    await persistencePaused;
+
+    const realResponseInsert = prisma.response.create({
+      data: {
+        surveyId: SURVEY_ID,
+        finished: true,
+        data: { source: "real respondent during persistence" },
+      },
+    });
+    const insertOutcome = await Promise.race([
+      realResponseInsert.then(() => "inserted" as const),
+      new Promise<"blocked">((resolve) => setTimeout(() => resolve("blocked"), 1_000)),
+    ]);
+
+    releasePersistence?.();
+    await expect(generation).resolves.toEqual({ createdCount: 20 });
+    await realResponseInsert;
+
+    expect(insertOutcome).toBe("inserted");
+    expect(await counts()).toEqual({
+      responses: 21,
+      displays: 22,
+      tags: 1,
+      tagLinks: 20,
+    });
+  });
+
+  test("rejects generated data when a real response arrives while the model is running", async () => {
+    let releaseGeneration: (() => void) | undefined;
+    const generationReleased = new Promise<void>((resolve) => {
+      releaseGeneration = resolve;
+    });
+    let generationStarted: (() => void) | undefined;
+    const modelIsRunning = new Promise<void>((resolve) => {
+      generationStarted = resolve;
+    });
+    const generatedDataset = await mocks.generateExampleResponseDataset();
+
+    mocks.generateExampleResponseDataset.mockImplementationOnce(async () => {
+      generationStarted?.();
+      await generationReleased;
+      return generatedDataset;
+    });
+
+    const generation = invoke();
+    await modelIsRunning;
+    await prisma.response.create({
+      data: {
+        surveyId: SURVEY_ID,
+        finished: true,
+        data: { source: "real respondent" },
+      },
+    });
+    releaseGeneration?.();
+
+    await expect(generation).rejects.toBeInstanceOf(OperationNotAllowedError);
+    expect(await counts()).toEqual({
+      responses: 1,
+      displays: 0,
+      tags: 0,
+      tagLinks: 0,
+    });
+  });
+
+  test("rejects generated data when the survey is archived while the model is running", async () => {
+    let releaseGeneration: (() => void) | undefined;
+    const generationReleased = new Promise<void>((resolve) => {
+      releaseGeneration = resolve;
+    });
+    let generationStarted: (() => void) | undefined;
+    const modelIsRunning = new Promise<void>((resolve) => {
+      generationStarted = resolve;
+    });
+    const generatedDataset = await mocks.generateExampleResponseDataset();
+
+    mocks.generateExampleResponseDataset.mockImplementationOnce(async () => {
+      generationStarted?.();
+      await generationReleased;
+      return generatedDataset;
+    });
+
+    const generation = invoke();
+    await modelIsRunning;
+    await prisma.survey.update({
+      where: { id: SURVEY_ID },
+      data: { archivedAt: new Date("2026-07-31T12:00:00.000Z") },
+    });
+    releaseGeneration?.();
+
+    await expect(generation).rejects.toBeInstanceOf(OperationNotAllowedError);
+    expect(await counts()).toEqual({
+      responses: 0,
+      displays: 0,
+      tags: 0,
+      tagLinks: 0,
     });
   });
 });
